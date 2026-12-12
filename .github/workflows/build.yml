@@ -43,6 +43,11 @@ on:
         required: false
         default: "next"
         type: string
+      clang_url:
+        description: "自定义 clang 10.0.6 tar.gz 直链（留空 = 用内置的多个源自动回退）"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   build:
@@ -101,16 +106,76 @@ jobs:
             echo "::warning::源码内核版本不是 4.19.113，版本串会与原厂不一致，vendor 模块可能加载失败"
           fi
 
-      - name: 下载 clang r383902（Android 11 / clang 10.0.6）
+      - name: 下载 clang r383902（clang 10.0.6，多源回退）
         shell: bash
         run: |
+          set -u
           mkdir -p toolchain
-          curl -fL --retry 3 --retry-delay 5 -o clang.tar.gz \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/clang-r383902.tar.gz"
-          mkdir -p toolchain/clang-r383902
-          tar -xzf clang.tar.gz -C toolchain/clang-r383902
-          rm -f clang.tar.gz
-          toolchain/clang-r383902/bin/clang --version | awk 'NR==1'
+
+          try_one() {
+            local name="$1" url="$2" code
+            echo "--- 源: $name"
+            echo "    $url"
+            rm -f clang.tar.gz
+            rm -rf toolchain/_x
+            mkdir -p toolchain/_x
+            code=$(curl -L -sS -o clang.tar.gz -w '%{http_code}' \
+                     --retry 2 --retry-all-errors --retry-delay 3 "$url" || echo 000)
+            echo "    HTTP $code / $(stat -c %s clang.tar.gz 2>/dev/null || echo 0) bytes"
+            if [ "$code" != "200" ]; then
+              echo "    响应开头: $(head -c 160 clang.tar.gz 2>/dev/null | tr -d '\r\n')"
+              return 1
+            fi
+            tar -xzf clang.tar.gz -C toolchain/_x || { echo "    解压失败"; return 1; }
+            if [ -x toolchain/_x/bin/clang ]; then
+              rm -rf toolchain/clang && mv toolchain/_x toolchain/clang
+            else
+              local bindir
+              bindir=$(find toolchain/_x -maxdepth 3 -type d -name bin | awk 'NR==1')
+              [ -n "$bindir" ] || { echo "    包里没找到 bin/"; return 1; }
+              rm -rf toolchain/clang && mv "$(dirname "$bindir")" toolchain/clang
+            fi
+            [ -x toolchain/clang/bin/clang ] || return 1
+            toolchain/clang/bin/clang --version | awk 'NR==1'
+            return 0
+          }
+
+          ok=0
+          # 0) 用户自己给的直链优先
+          user_url="${{ inputs.clang_url }}"
+          if [ -n "$user_url" ]; then
+            if try_one "自定义 clang_url" "$user_url"; then ok=1; fi
+          fi
+          # 1) Android 11 tag 里的 r383902（最靠谱：那个 tag 上必然存在）
+          if [ "$ok" = "0" ]; then
+            if try_one "AOSP tag android-11.0.0_r48" \
+                "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz"; then ok=1; fi
+          fi
+          # 2) 同一 tag 的另一个小版本
+          if [ "$ok" = "0" ]; then
+            if try_one "AOSP tag android-11.0.0_r39" \
+                "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r39/clang-r383902.tar.gz"; then ok=1; fi
+          fi
+          # 3) master / main 分支
+          if [ "$ok" = "0" ]; then
+            if try_one "AOSP googlesource (master)" \
+                "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/clang-r383902.tar.gz"; then ok=1; fi
+          fi
+          # 4) LineageOS 的单个 clang 镜像仓
+          if [ "$ok" = "0" ]; then
+            if try_one "LineageOS mirror (lineage-18.1)" \
+                "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r383902/archive/refs/heads/lineage-18.1.tar.gz"; then ok=1; fi
+          fi
+          if [ "$ok" = "0" ]; then
+            if try_one "LineageOS mirror (lineage-19.1)" \
+                "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r383902/archive/refs/heads/lineage-19.1.tar.gz"; then ok=1; fi
+          fi
+          if [ "$ok" = "0" ]; then
+            echo "::error::所有 clang 源都失败（含 googlesource / LineageOS 镜像）。请把可用的 clang 10.0.6 tar.gz 直链填到 clang_url 再跑"
+            exit 1
+          fi
+          rm -rf toolchain/_x clang.tar.gz
+          echo "工具链: $(du -sh toolchain/clang | awk '{print $1}')"
 
       - name: 集成 KernelSU-Next
         shell: bash
@@ -125,7 +190,7 @@ jobs:
         shell: bash
         env:
           KERNEL_DIR: ${{ github.workspace }}/kernel
-          CLANG_DIR: ${{ github.workspace }}/toolchain/clang-r383902
+          CLANG_DIR: ${{ github.workspace }}/toolchain/clang
           CONFIG_FILE: ${{ github.workspace }}/configs/thyme-miui-12.0.10.config
           OUT: ${{ github.workspace }}/out
           JOBS: 4
@@ -135,8 +200,22 @@ jobs:
       - name: 下载并校验原厂 boot.img
         shell: bash
         run: |
-          curl -fL --retry 3 --retry-delay 5 -o stock_boot.img "${{ inputs.boot_img_url }}"
-          ls -l stock_boot.img
+          url="${{ inputs.boot_img_url }}"
+          echo "下载: $url"
+          code=$(curl -L -sS -o stock_boot.img -w '%{http_code}' \
+                   --retry 3 --retry-all-errors --retry-delay 5 "$url" || echo 000)
+          size=$(stat -c %s stock_boot.img 2>/dev/null || echo 0)
+          echo "HTTP $code / $size 字节"
+          if [ "$code" != "200" ]; then
+            echo "::error::boot.img 下载失败（HTTP $code）。400/403 通常是链接不是直链、或 URL 里有中文/空格；404 是 Release 资产不存在或仓库是私有的"
+            exit 1
+          fi
+          if [ "$size" -lt 50000000 ]; then
+            echo "::error::下载到的文件只有 $size 字节，八成是网页不是 boot.img"
+            exit 1
+          fi
+          head -c 8 stock_boot.img | od -An -tx1 | tr -d ' \n' | grep -q '^414e44524f494421$' \
+            || { echo "::error::文件头不是 ANDROID!，不是 boot 镜像"; exit 1; }
           got=$(sha256sum stock_boot.img | awk '{print $1}')
           echo "sha256 = $got"
           want="${{ inputs.boot_img_sha256 }}"
