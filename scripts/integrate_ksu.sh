@@ -60,6 +60,26 @@ grep -n 'thyme-ksu: include paths' -A4 "$KB" | tail -5 || true
 find "$KSU_DIR" -maxdepth 3 -type d -name uapi | awk '{print "    uapi: "$0}'
 find "$KSU_DIR" -maxdepth 4 -name app_profile.h | awk '{print "    header: "$0}'
 
+# ---------------------------------------------------------------------
+# 4.19 兼容垫片
+# linux/pgtable.h 到 v5.8 才从 linux/mm.h 拆出来，4.19.113 上没有这个文件，
+# 而 KernelSU 的 feature/sucompat.c 无条件 include 它。
+# 我们在 drivers/kernelsu/include/linux/ 里放一个同名垫片，只对本目录生效。
+# ---------------------------------------------------------------------
+log "写入 4.19 兼容头"
+mkdir -p "$KSU_DIR/include/linux"
+if [ ! -f "$KSU_DIR/include/linux/pgtable.h" ]; then
+  cat > "$KSU_DIR/include/linux/pgtable.h" <<'EOF'
+/* thyme-ksu compat: 4.19 没有 include/linux/pgtable.h（v5.8 才拆出来） */
+#ifndef __THYME_COMPAT_LINUX_PGTABLE_H
+#define __THYME_COMPAT_LINUX_PGTABLE_H
+#include <linux/mm.h>
+#include <asm/pgtable.h>
+#endif
+EOF
+fi
+ls -l "$KSU_DIR/include/linux/pgtable.h"
+
 grep -q 'drivers/kernelsu/Kconfig' "$KERNEL_DIR/drivers/Kconfig" \
   || printf '\nsource "drivers/kernelsu/Kconfig"\n' >> "$KERNEL_DIR/drivers/Kconfig"
 grep -q 'kernelsu/' "$KERNEL_DIR/drivers/Makefile" \
