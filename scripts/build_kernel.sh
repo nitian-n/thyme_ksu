@@ -23,6 +23,8 @@ BOOT_MAX=201326592
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+printf '== build_kernel.sh rev2 (dtc -fcommon 补丁已内置) ==\n'
+
 [ -d "$KERNEL_DIR" ]  || die "内核源码不存在: $KERNEL_DIR"
 [ -x "$CLANG_DIR/bin/clang" ] || die "clang 不存在: $CLANG_DIR/bin/clang"
 [ -f "$CONFIG_FILE" ] || die "config 不存在: $CONFIG_FILE"
@@ -45,6 +47,10 @@ MK=(
   LD=ld.lld AR=llvm-ar NM=llvm-nm
   OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
   HOSTCC=gcc HOSTCXX=g++
+  # 4.19 的 scripts/dtc 里 yylloc 是暂定定义，GCC>=10 默认 -fno-common 会报
+  # "multiple definition of `yylloc'"。这里给宿主工具把老行为加回来。
+  HOSTCFLAGS=-fcommon
+  HOSTCXXFLAGS=-fcommon
 )
 
 log "工具链"
@@ -79,6 +85,21 @@ grep -q '^CONFIG_MODVERSIONS=y' "$OUT/.config" \
   || die "MODVERSIONS 丢了，vendor 的 .ko 会全部加载失败"
 grep -q '^CONFIG_LOCALVERSION="-perf-g585f617d3342"' "$OUT/.config" \
   || die "LOCALVERSION 被改动了，版本串对不上原厂"
+
+# ---------------------------------------------------------------
+# 4.19 老内核 + 新版宿主 GCC 的已知坑：scripts/dtc 里 yylloc 是暂定定义，
+# GCC>=10 默认 -fno-common 会报 multiple definition。
+# 这里直接改树（不依赖 make 变量传递是否生效），并回显自检结果。
+# ---------------------------------------------------------------
+log "修补宿主工具链兼容问题 (build_kernel.sh rev2)"
+DTC_MK="$KERNEL_DIR/scripts/dtc/Makefile"
+[ -f "$DTC_MK" ] || die "找不到 $DTC_MK"
+if ! grep -q 'HOST_EXTRACFLAGS += -fcommon' "$DTC_MK"; then
+  printf '\n# thyme-ksu: GCC>=10 默认 -fno-common，dtc 的 yylloc 是暂定定义\nHOST_EXTRACFLAGS += -fcommon\n' >> "$DTC_MK"
+fi
+grep -n 'fcommon' "$DTC_MK" || die "dtc 的 -fcommon 没写进 Makefile"
+# 同时清掉可能残留的 dtc 目标文件，确保用新参数重编
+rm -rf "$OUT/scripts/dtc"
 
 log "开始编译 -j$JOBS"
 time make "${MK[@]}" -j"$JOBS" Image
