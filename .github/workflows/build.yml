@@ -69,6 +69,18 @@ jobs:
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
             libelf-dev libssl-dev lz4 xz-utils zip unzip python3
 
+      - name: 增加 swap（小内存 runner 防 OOM）
+        shell: bash
+        run: |
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 6G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=6144
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile >/dev/null
+            sudo swapon /swapfile
+          fi
+          free -h
+          nproc
+
       - name: 解析内核分支
         id: br
         shell: bash
@@ -193,9 +205,17 @@ jobs:
           CLANG_DIR: ${{ github.workspace }}/toolchain/clang
           CONFIG_FILE: ${{ github.workspace }}/configs/thyme-miui-12.0.10.config
           OUT: ${{ github.workspace }}/out
-          JOBS: 4
           HOOK_MODE: ${{ inputs.hook_mode }}
         run: bash scripts/build_kernel.sh
+
+      - name: 失败时收集诊断
+        if: failure()
+        shell: bash
+        run: |
+          echo "===== free ====="; free -h || true
+          echo "===== 磁盘 ====="; df -h || true
+          echo "===== dmesg 尾部（看有没有 OOM-kill） ====="
+          sudo dmesg | tail -60 || true
 
       - name: 下载并校验原厂 boot.img
         shell: bash
