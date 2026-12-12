@@ -1,0 +1,183 @@
+name: build-thyme-ksu
+
+# 小米10S (thyme) / MIUI 12.0.10 / Android 11 / 4.19.113 / 非 GKI
+# 产出：内置 KernelSU-Next 的 Image + 已替换 kernel 的 boot-ksu.img
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "内核源码仓库 URL"
+        required: true
+        default: "https://github.com/MiCode/Xiaomi_Kernel_OpenSource"
+        type: string
+      kernel_branch:
+        description: "分支名（留空 = 自动挑选 thyme 分支）"
+        required: false
+        default: ""
+        type: string
+      boot_img_url:
+        description: "原厂 boot.img 直链（GitHub Release / 任意可直链地址）"
+        required: true
+        type: string
+      boot_img_sha256:
+        description: "原厂 boot.img 的 sha256（留空跳过校验）"
+        required: false
+        default: ""
+        type: string
+      hook_mode:
+        description: "KernelSU hook 方式"
+        required: true
+        default: "kprobe"
+        type: choice
+        options:
+          - kprobe
+          - manual
+      susfs_patch_url:
+        description: "SUSFS 补丁 URL（留空 = 不启用）"
+        required: false
+        default: ""
+        type: string
+      ksu_branch:
+        description: "KernelSU-Next 分支/标签"
+        required: false
+        default: "next"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      EXPECTED_VERSION: "4.19.113-perf-g585f617d3342"
+      BASE_SHA256: "e51a94fc38d6360caf264ff0c2f5feaf2472e4337e4a1c02d0857ab8c9f1fcf6"
+
+    steps:
+      - name: 取本仓库（脚本 / config / 打包工具）
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bc bison build-essential ccache curl flex git xxd \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            libelf-dev libssl-dev lz4 xz-utils zip unzip python3
+
+      - name: 解析内核分支
+        id: br
+        shell: bash
+        run: |
+          repo="${{ inputs.kernel_repo }}"
+          br="${{ inputs.kernel_branch }}"
+          if [ -z "$br" ]; then
+            mapfile -t cand < <(git ls-remote --heads "$repo" \
+              | sed 's#.*refs/heads/##' | grep -i thyme | sort || true)
+            echo "检测到 thyme 相关分支: ${cand[*]:-<无>}"
+            for c in "${cand[@]:-}"; do
+              case "$c" in thyme-r-oss|thyme-r|thyme) br="$c"; break;; esac
+            done
+            if [ -z "$br" ]; then
+              for c in "${cand[@]:-}"; do case "$c" in *-r-oss|*-r) br="$c"; break;; esac; done
+            fi
+            if [ -z "$br" ] && [ "${#cand[@]}" -gt 0 ]; then
+              br="${cand[0]}"
+            fi
+            if [ -n "$br" ]; then :; else echo "::error::没找到 thyme 分支，请手动填 kernel_branch"; exit 1; fi
+          fi
+          echo "使用分支: $br"
+          echo "branch=$br" >> "$GITHUB_OUTPUT"
+
+      - name: 克隆内核源码
+        shell: bash
+        run: |
+          git clone --depth=1 --single-branch -b "${{ steps.br.outputs.branch }}" \
+            "${{ inputs.kernel_repo }}" "$GITHUB_WORKSPACE/kernel"
+          ls "$GITHUB_WORKSPACE/kernel/arch/arm64/configs/vendor/" | awk 'NR<=20'
+          sed -n '1,5p' "$GITHUB_WORKSPACE/kernel/Makefile"
+          sub="$(awk '/^SUBLEVEL =/{print $3}' "$GITHUB_WORKSPACE/kernel/Makefile")"
+          echo "源码 SUBLEVEL = $sub （原厂是 113）"
+          if [ "$sub" != "113" ]; then
+            echo "::warning::源码内核版本不是 4.19.113，版本串会与原厂不一致，vendor 模块可能加载失败"
+          fi
+
+      - name: 下载 clang r383902（Android 11 / clang 10.0.6）
+        shell: bash
+        run: |
+          mkdir -p toolchain
+          curl -fL --retry 3 --retry-delay 5 -o clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/clang-r383902.tar.gz"
+          mkdir -p toolchain/clang-r383902
+          tar -xzf clang.tar.gz -C toolchain/clang-r383902
+          rm -f clang.tar.gz
+          toolchain/clang-r383902/bin/clang --version | awk 'NR==1'
+
+      - name: 集成 KernelSU-Next
+        shell: bash
+        env:
+          KERNEL_DIR: ${{ github.workspace }}/kernel
+          KSU_BRANCH: ${{ inputs.ksu_branch }}
+          HOOK_MODE: ${{ inputs.hook_mode }}
+          SUSFS_PATCH: ${{ inputs.susfs_patch_url }}
+        run: bash scripts/integrate_ksu.sh
+
+      - name: 编译内核
+        shell: bash
+        env:
+          KERNEL_DIR: ${{ github.workspace }}/kernel
+          CLANG_DIR: ${{ github.workspace }}/toolchain/clang-r383902
+          CONFIG_FILE: ${{ github.workspace }}/configs/thyme-miui-12.0.10.config
+          OUT: ${{ github.workspace }}/out
+          JOBS: 4
+          HOOK_MODE: ${{ inputs.hook_mode }}
+        run: bash scripts/build_kernel.sh
+
+      - name: 下载并校验原厂 boot.img
+        shell: bash
+        run: |
+          curl -fL --retry 3 --retry-delay 5 -o stock_boot.img "${{ inputs.boot_img_url }}"
+          ls -l stock_boot.img
+          got=$(sha256sum stock_boot.img | awk '{print $1}')
+          echo "sha256 = $got"
+          want="${{ inputs.boot_img_sha256 }}"
+          if [ -n "$want" ] && [ "$got" != "$want" ]; then
+            echo "::error::boot.img sha256 不匹配，期望 $want"; exit 1
+          fi
+          if [ -z "$want" ] && [ "$got" != "${{ env.BASE_SHA256 }}" ]; then
+            echo "::warning::boot.img 不是 V12.0.10.0.RGACNXM 那份（sha 不符），继续但注意风险"
+          fi
+
+      - name: 回填 boot.img
+        shell: bash
+        run: |
+          python3 tools/repack_boot.py stock_boot.img \
+            out/arch/arm64/boot/Image boot-ksu.img
+          ls -l boot-ksu.img
+          sha256sum boot-ksu.img
+
+      - name: 汇总
+        shell: bash
+        run: |
+          {
+            echo "### thyme 内核构建结果"
+            echo ""
+            echo "- 内核分支: \`${{ steps.br.outputs.branch }}\`"
+            echo "- KernelSU: \`${KSU_COMMIT:-unknown}\` / hook=\`${{ inputs.hook_mode }}\`"
+            echo "- 版本串: \`${EXPECTED_VERSION}\`"
+            echo "- Image: $(stat -c %s out/arch/arm64/boot/Image) 字节"
+            echo "- boot-ksu.img: $(stat -c %s boot-ksu.img) 字节"
+            echo ""
+            echo "刷入: \`fastboot flash boot boot-ksu.img\`"
+            echo "回滚: \`fastboot flash boot stock_boot.img\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: thyme-ksu-${{ github.run_number }}
+          path: |
+            boot-ksu.img
+            out/arch/arm64/boot/Image
+            out/.config
+          if-no-files-found: error
+          retention-days: 14
