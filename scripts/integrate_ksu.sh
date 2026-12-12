@@ -33,6 +33,32 @@ rm -rf "$KERNEL_DIR/drivers/kernelsu"
 mkdir -p "$KERNEL_DIR/drivers/kernelsu"
 cp -a "$tmp/ksun/kernel/." "$KERNEL_DIR/drivers/kernelsu/"
 rm -rf "$KERNEL_DIR/drivers/kernelsu/.git"
+KSU_DIR="$KERNEL_DIR/drivers/kernelsu"
+
+# 某些 commit 把 uapi/ 放在仓库根目录而不是 kernel/ 下
+if [ -d "$tmp/ksun/uapi" ] && [ ! -d "$KSU_DIR/uapi" ]; then
+  log "补拷仓库根目录的 uapi/ 头文件"
+  cp -a "$tmp/ksun/uapi" "$KSU_DIR/uapi"
+fi
+
+# policy/allowlist.h 里是 #include "uapi/app_profile.h"，需要把 drivers/kernelsu
+# 本身（以及它的 include/）加进搜索路径，否则 uapi 头部找不到。
+KB="$KSU_DIR/Kbuild"
+[ -f "$KB" ] || die "找不到 $KB，KernelSU 目录结构变了"
+if ! grep -q 'thyme-ksu: include paths' "$KB"; then
+  cat >> "$KB" <<'EOF'
+
+# thyme-ksu: include paths（修 uapi/app_profile.h 找不到）
+ccflags-y += -I$(srctree)/drivers/kernelsu
+ccflags-y += -I$(srctree)/drivers/kernelsu/include
+subdir-ccflags-y += -I$(srctree)/drivers/kernelsu
+subdir-ccflags-y += -I$(srctree)/drivers/kernelsu/include
+EOF
+fi
+log "已注入的 include 路径"
+grep -n 'thyme-ksu: include paths' -A4 "$KB" | tail -5 || true
+find "$KSU_DIR" -maxdepth 3 -type d -name uapi | awk '{print "    uapi: "$0}'
+find "$KSU_DIR" -maxdepth 4 -name app_profile.h | awk '{print "    header: "$0}'
 
 grep -q 'drivers/kernelsu/Kconfig' "$KERNEL_DIR/drivers/Kconfig" \
   || printf '\nsource "drivers/kernelsu/Kconfig"\n' >> "$KERNEL_DIR/drivers/Kconfig"
