@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# 编译 thyme (Xiaomi Mi 10S / SM8250 / 4.19.113) 内核，产出 Image
+#
+# 环境变量:
+#   KERNEL_DIR        内核源码目录（必填）
+#   CLANG_DIR         clang 工具链目录（必填）
+#   CONFIG_FILE       完整 .config（必填，configs/thyme-miui-12.0.10.config）
+#   OUT               输出目录（默认 $PWD/out）
+#   JOBS              并行数（默认 nproc）
+#   HOOK_MODE         kprobe | manual
+#   EXPECTED_VERSION  期望的内核版本串（默认 4.19.113-perf-g585f617d3342）
+set -euo pipefail
+
+KERNEL_DIR="${KERNEL_DIR:?}"
+CLANG_DIR="${CLANG_DIR:?}"
+CONFIG_FILE="${CONFIG_FILE:?}"
+OUT="${OUT:-$PWD/out}"
+JOBS="${JOBS:-$(nproc --all)}"
+HOOK_MODE="${HOOK_MODE:-kprobe}"
+EXPECTED_VERSION="${EXPECTED_VERSION:-4.19.113-perf-g585f617d3342}"
+BOOT_MAX=201326592
+
+log() { printf '\n==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+[ -d "$KERNEL_DIR" ]  || die "内核源码不存在: $KERNEL_DIR"
+[ -x "$CLANG_DIR/bin/clang" ] || die "clang 不存在: $CLANG_DIR/bin/clang"
+[ -f "$CONFIG_FILE" ] || die "config 不存在: $CONFIG_FILE"
+
+export PATH="$CLANG_DIR/bin:$PATH"
+export ARCH=arm64 SUBARCH=arm64
+
+CCVAL="clang"
+if command -v ccache >/dev/null; then
+  export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
+  CCVAL="ccache clang"
+fi
+
+MK=(
+  -C "$KERNEL_DIR" "O=$OUT" ARCH=arm64
+  "CC=$CCVAL"
+  CLANG_TRIPLE=aarch64-linux-gnu-
+  CROSS_COMPILE=aarch64-linux-gnu-
+  CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+  LD=ld.lld AR=llvm-ar NM=llvm-nm
+  OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+  HOSTCC=gcc HOSTCXX=g++
+)
+
+log "工具链"
+"$CLANG_DIR/bin/clang" --version | awk 'NR==1'
+aarch64-linux-gnu-ld --version 2>/dev/null | awk 'NR==1' || echo "   (无 aarch64 binutils，只用 ld.lld)"
+
+# 版本串完全由 CONFIG_LOCALVERSION 决定，屏蔽 setlocalversion 的 git 后缀
+log "锁定内核版本串 = $EXPECTED_VERSION"
+printf '#!/bin/sh\necho ""\n' > "$KERNEL_DIR/scripts/setlocalversion"
+chmod +x "$KERNEL_DIR/scripts/setlocalversion"
+
+mkdir -p "$OUT"
+log "写入原厂 .config"
+cp "$CONFIG_FILE" "$OUT/.config"
+make "${MK[@]}" olddefconfig >/dev/null
+
+SC="$KERNEL_DIR/scripts/config"
+log "修正 KernelSU 相关开关 (hook=$HOOK_MODE)"
+"$SC" --file "$OUT/.config" -e KSU
+if [ "$HOOK_MODE" = "manual" ]; then
+  "$SC" --file "$OUT/.config" -e KSU_MANUAL_HOOK -d KSU_WITH_KPROBES -e KPROBES
+else
+  "$SC" --file "$OUT/.config" -e KSU_WITH_KPROBES -e KPROBES -d KSU_MANUAL_HOOK
+fi
+make "${MK[@]}" olddefconfig >/dev/null
+
+log "配置自检"
+grep -E '^CONFIG_(KSU|KPROBES|MODVERSIONS|LOCALVERSION)' "$OUT/.config" || true
+grep -q '^CONFIG_KSU=y' "$OUT/.config" \
+  || die "CONFIG_KSU 没生效：drivers/kernelsu/Kconfig 没被 source，或 Kconfig 符号名变了"
+grep -q '^CONFIG_MODVERSIONS=y' "$OUT/.config" \
+  || die "MODVERSIONS 丢了，vendor 的 .ko 会全部加载失败"
+grep -q '^CONFIG_LOCALVERSION="-perf-g585f617d3342"' "$OUT/.config" \
+  || die "LOCALVERSION 被改动了，版本串对不上原厂"
+
+log "开始编译 -j$JOBS"
+time make "${MK[@]}" -j"$JOBS" Image
+
+IMG="$OUT/arch/arm64/boot/Image"
+[ -f "$IMG" ] || die "没有产出 Image"
+
+SIZE=$(stat -c %s "$IMG")
+log "产物 $IMG ($SIZE 字节)"
+[ "$SIZE" -lt "$BOOT_MAX" ] || die "Image 超过 boot 分区大小"
+
+VER="$(strings "$IMG" | grep -m1 -o 'Linux version [^ ]*' | awk '{print $3}' || true)"
+echo "    版本串 : $VER"
+[ "$VER" = "$EXPECTED_VERSION" ] \
+  || die "版本串不匹配（期望 $EXPECTED_VERSION）—— vendor 模块会拒绝加载"
+strings "$IMG" | grep -q "$EXPECTED_VERSION SMP" \
+  || die "找不到 vermagic 串，检查 CONFIG_MODVERSIONS / PREEMPT"
+echo "    vermagic: $(strings "$IMG" | grep -m1 "$EXPECTED_VERSION SMP" || true)"
+
+if [ -f "$OUT/System.map" ]; then
+  N="$(grep -ci ' ksu_' "$OUT/System.map" || true)"
+  N="${N:-0}"
+  echo "    KSU 符号: $N 个"
+  [ "$N" -gt 5 ] || die "System.map 里几乎没有 ksu_ 符号，KernelSU 没真正编进去"
+fi
+
+log "编译完成"
