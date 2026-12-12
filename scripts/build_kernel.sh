@@ -147,8 +147,15 @@ if [ "${KSU_ONLY:-0}" = "1" ]; then
   set -e
   echo
   log "===== 错误清单（去重） ====="
-  grep -E 'error:|fatal error:|undefined reference|No rule to make' "$OUT/ksu-scan.log" \
-    | sed 's#^.*/kernel/##' | sort -u | awk 'NR<=120'
+  if grep -qE 'error:|fatal error:|undefined reference|No rule to make' "$OUT/ksu-scan.log"; then
+    grep -E 'error:|fatal error:|undefined reference|No rule to make' "$OUT/ksu-scan.log" \
+      | sed 's#^.*/kernel/##' | sort -u | awk 'NR<=120'
+    echo
+    log "有错误，见上"
+  else
+    echo "（空）drivers/kernelsu 全部编译通过"
+    log "扫描通过，可以跑全量了"
+  fi
   echo
   log "完整日志：$OUT/ksu-scan.log"
   exit 0
