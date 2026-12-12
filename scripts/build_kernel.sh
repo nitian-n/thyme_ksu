@@ -135,6 +135,10 @@ if [ "${KSU_ONLY:-0}" = "1" ]; then
   log "scan 模式：只编 drivers/kernelsu/（不产出 Image）"
   set +e
   make "${MK[@]}" prepare >/dev/null 2>&1
+  # flask.h / av_permissions.h 是 security/selinux/genheaders 生成的，
+  # 只单独编 drivers/kernelsu 时没人去生成它们 → 会假报 flask.h not found。
+  # 所以先把 security/selinux 编出来（几秒），再编 kernelsu。
+  make "${MK[@]}" security/selinux/ >/dev/null 2>&1
   make "${MK[@]}" -k drivers/kernelsu/ 2>&1 | tee "$OUT/ksu-scan.log"
   if grep -q 'No rule to make target' "$OUT/ksu-scan.log"; then
     log "该树不支持单独编子目录，退回全量 -k"
