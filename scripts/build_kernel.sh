@@ -23,7 +23,18 @@ BOOT_MAX=201326592
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-printf '== build_kernel.sh rev2 (dtc -fcommon 补丁已内置) ==\n'
+printf '== build_kernel.sh rev3 (无 ccache / 并行度按内存收敛) ==\n'
+
+# 按内存收敛并行度：clang 编译单个 .c 峰值约 1.5-2G
+if [ -r /proc/meminfo ]; then
+  mem_gb=$(( $(awk '/^MemTotal:/{print $2}' /proc/meminfo) / 1024 / 1024 ))
+  max_jobs=$(( mem_gb / 2 ))
+  if [ "$max_jobs" -lt 1 ]; then max_jobs=1; fi
+  if [ "$JOBS" -gt "$max_jobs" ]; then
+    printf '内存 %sG，并行度 %s -> %s\n' "$mem_gb" "$JOBS" "$max_jobs"
+    JOBS="$max_jobs"
+  fi
+fi
 
 [ -d "$KERNEL_DIR" ]  || die "内核源码不存在: $KERNEL_DIR"
 [ -x "$CLANG_DIR/bin/clang" ] || die "clang 不存在: $CLANG_DIR/bin/clang"
@@ -32,11 +43,10 @@ printf '== build_kernel.sh rev2 (dtc -fcommon 补丁已内置) ==\n'
 export PATH="$CLANG_DIR/bin:$PATH"
 export ARCH=arm64 SUBARCH=arm64
 
+# 绝对不要用 ccache：ccache 4.7/4.8 与 clang 组合时会把编译器 stderr 接进一个
+# 提前关闭的管道，表现就是 "LLVM ERROR: IO failure on output stream: Broken pipe"。
+export CCACHE_DISABLE=1
 CCVAL="clang"
-if command -v ccache >/dev/null; then
-  export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
-  CCVAL="ccache clang"
-fi
 
 MK=(
   -C "$KERNEL_DIR" "O=$OUT" ARCH=arm64
