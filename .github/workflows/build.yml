@@ -28,9 +28,10 @@ on:
       hook_mode:
         description: "KernelSU hook 方式"
         required: true
-        default: "kprobe"
+        default: "syscall_table"
         type: choice
         options:
+          - syscall_table
           - kprobe
           - manual
       susfs_patch_url:
@@ -39,15 +40,23 @@ on:
         default: ""
         type: string
       ksu_branch:
-        description: "KernelSU-Next 分支/标签"
+        description: "KernelSU-Next 分支/标签（legacy = 4.19 兼容线）"
         required: false
-        default: "next"
+        default: "v3.4.0-legacy"
         type: string
       clang_url:
         description: "自定义 clang 10.0.6 tar.gz 直链（留空 = 用内置的多个源自动回退）"
         required: false
         default: ""
         type: string
+      scan_only:
+        description: "只扫描 KernelSU 编译错误（快，一次列出全部缺口，不产出内核）"
+        required: true
+        default: "no"
+        type: choice
+        options:
+          - "no"
+          - "yes"
 
 jobs:
   build:
@@ -206,6 +215,8 @@ jobs:
           CONFIG_FILE: ${{ github.workspace }}/configs/thyme-miui-12.0.10.config
           OUT: ${{ github.workspace }}/out
           HOOK_MODE: ${{ inputs.hook_mode }}
+          KSU_ONLY: ${{ inputs.scan_only == 'yes' && '1' || '0' }}
+          MAKE_KEEP: ${{ inputs.scan_only == 'yes' && '1' || '0' }}
         run: bash scripts/build_kernel.sh
 
       - name: 失败时收集诊断
@@ -218,6 +229,7 @@ jobs:
           sudo dmesg | tail -60 || true
 
       - name: 下载并校验原厂 boot.img
+        if: ${{ inputs.scan_only != 'yes' }}
         shell: bash
         run: |
           url="${{ inputs.boot_img_url }}"
@@ -247,6 +259,7 @@ jobs:
           fi
 
       - name: 回填 boot.img
+        if: ${{ inputs.scan_only != 'yes' }}
         shell: bash
         run: |
           python3 tools/repack_boot.py stock_boot.img \
@@ -255,6 +268,7 @@ jobs:
           sha256sum boot-ksu.img
 
       - name: 汇总
+        if: ${{ inputs.scan_only != 'yes' }}
         shell: bash
         run: |
           {
@@ -271,6 +285,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传产物
+        if: ${{ inputs.scan_only != 'yes' }}
         uses: actions/upload-artifact@v4
         with:
           name: thyme-ksu-${{ github.run_number }}
