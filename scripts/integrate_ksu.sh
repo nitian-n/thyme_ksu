@@ -80,6 +80,83 @@ EOF
 fi
 ls -l "$KSU_DIR/include/linux/pgtable.h"
 
+# ---------------------------------------------------------------------
+# 4.19 缺失的 API 实现
+#   strncpy_from_user_nofault / copy_from_user_nofault 都是 v5.x 才加的，
+#   4.19 只有 strncpy_from_user。这里用 __weak 补一份，将来内核自己有也不会冲突。
+# ---------------------------------------------------------------------
+log "写入 4.19 缺失 API 的兼容实现"
+cat > "$KSU_DIR/thyme_compat.h" <<'EOF'
+/* thyme-ksu: 4.19 缺失 API 的声明 */
+#ifndef __THYME_COMPAT_H
+#define __THYME_COMPAT_H
+#include <linux/version.h>
+#include <linux/uaccess.h>
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+extern long strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr, long count);
+extern long copy_from_user_nofault(void *dst, const void __user *src, size_t size);
+#endif
+#endif
+EOF
+
+cat > "$KSU_DIR/thyme_compat_nofault.c" <<'EOF'
+/* thyme-ksu: 4.19 缺失的 nofault 用户态拷贝实现（取自 v5.8 上游） */
+#include <linux/version.h>
+#include <linux/uaccess.h>
+#include <linux/mm.h>
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+
+__weak long strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr,
+				      long count)
+{
+	mm_segment_t old_fs = get_fs();
+	long ret;
+
+	if (unlikely(count <= 0))
+		return 0;
+
+	set_fs(USER_DS);
+	pagefault_disable();
+	ret = strncpy_from_user(dst, unsafe_addr, count);
+	pagefault_enable();
+	set_fs(old_fs);
+
+	if (ret >= count) {
+		ret = count;
+		dst[ret - 1] = '\0';
+	} else if (ret > 0) {
+		ret++;
+	}
+	return ret;
+}
+
+__weak long copy_from_user_nofault(void *dst, const void __user *src, size_t size)
+{
+	long ret;
+
+	/* 不用 access_ok：4.19 是 (type, addr, size) 三参数，5.0 才改成两个 */
+	pagefault_disable();
+	ret = __copy_from_user_inatomic(dst, src, size);
+	pagefault_enable();
+
+	return ret ? -EFAULT : 0;
+}
+
+#endif /* < 5.8 */
+EOF
+
+if ! grep -q 'thyme-ksu: compat' "$KB"; then
+  cat >> "$KB" <<'EOF'
+
+# thyme-ksu: compat（4.19 缺失 API + 强制包含声明头）
+ccflags-y += -include $(srctree)/drivers/kernelsu/thyme_compat.h
+subdir-ccflags-y += -include $(srctree)/drivers/kernelsu/thyme_compat.h
+obj-$(CONFIG_KSU) += thyme_compat_nofault.o
+EOF
+fi
+ls -l "$KSU_DIR/thyme_compat.h" "$KSU_DIR/thyme_compat_nofault.c"
+
 grep -q 'drivers/kernelsu/Kconfig' "$KERNEL_DIR/drivers/Kconfig" \
   || printf '\nsource "drivers/kernelsu/Kconfig"\n' >> "$KERNEL_DIR/drivers/Kconfig"
 grep -q 'kernelsu/' "$KERNEL_DIR/drivers/Makefile" \
