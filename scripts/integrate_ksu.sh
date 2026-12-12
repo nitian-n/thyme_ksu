@@ -61,15 +61,25 @@ find "$KSU_DIR" -maxdepth 3 -type d -name uapi | awk '{print "    uapi: "$0}'
 find "$KSU_DIR" -maxdepth 4 -name app_profile.h | awk '{print "    header: "$0}'
 
 # ---------------------------------------------------------------------
-# 4.19 兼容垫片
-# linux/pgtable.h 到 v5.8 才从 linux/mm.h 拆出来，4.19.113 上没有这个文件，
-# 而 KernelSU 的 feature/sucompat.c 无条件 include 它。
-# 我们在 drivers/kernelsu/include/linux/ 里放一个同名垫片，只对本目录生效。
+# 4.19 兼容
+#   legacy 分支自带 compat/kernel_compat.h（里面就有 strncpy_from_user_nofault
+#   声明、access_ok 三参数适配、kvmalloc 等），检测到就什么都别动；
+#   只有旧分支才需要我们自己写垫片。
 # ---------------------------------------------------------------------
-log "写入 4.19 兼容头"
-mkdir -p "$KSU_DIR/include/linux"
-if [ ! -f "$KSU_DIR/include/linux/pgtable.h" ]; then
-  cat > "$KSU_DIR/include/linux/pgtable.h" <<'EOF'
+HAS_LEGACY_COMPAT=0
+if [ -f "$KSU_DIR/compat/kernel_compat.h" ]; then
+  HAS_LEGACY_COMPAT=1
+fi
+
+if [ "$HAS_LEGACY_COMPAT" = "1" ]; then
+  log "检测到 KernelSU 自带 4.19 兼容层（compat/kernel_compat.h），跳过自定义垫片"
+else
+  log "未检测到自带兼容层，写入自定义垫片"
+
+  # 垫片 1：linux/pgtable.h（v5.8 才拆出来的头）
+  mkdir -p "$KSU_DIR/include/linux"
+  if [ ! -f "$KSU_DIR/include/linux/pgtable.h" ]; then
+    cat > "$KSU_DIR/include/linux/pgtable.h" <<'EOF'
 /* thyme-ksu compat: 4.19 没有 include/linux/pgtable.h（v5.8 才拆出来） */
 #ifndef __THYME_COMPAT_LINUX_PGTABLE_H
 #define __THYME_COMPAT_LINUX_PGTABLE_H
@@ -77,16 +87,10 @@ if [ ! -f "$KSU_DIR/include/linux/pgtable.h" ]; then
 #include <asm/pgtable.h>
 #endif
 EOF
-fi
-ls -l "$KSU_DIR/include/linux/pgtable.h"
+  fi
 
-# ---------------------------------------------------------------------
-# 4.19 缺失的 API 实现
-#   strncpy_from_user_nofault / copy_from_user_nofault 都是 v5.x 才加的，
-#   4.19 只有 strncpy_from_user。这里用 __weak 补一份，将来内核自己有也不会冲突。
-# ---------------------------------------------------------------------
-log "写入 4.19 缺失 API 的兼容实现"
-cat > "$KSU_DIR/thyme_compat.h" <<'EOF'
+  # 垫片 2：strncpy_from_user_nofault / copy_from_user_nofault（v5.x 才加）
+  cat > "$KSU_DIR/thyme_compat.h" <<'EOF'
 /* thyme-ksu: 4.19 缺失 API 的声明 */
 #ifndef __THYME_COMPAT_H
 #define __THYME_COMPAT_H
@@ -99,7 +103,7 @@ extern long copy_from_user_nofault(void *dst, const void __user *src, size_t siz
 #endif
 EOF
 
-cat > "$KSU_DIR/thyme_compat_nofault.c" <<'EOF'
+  cat > "$KSU_DIR/thyme_compat_nofault.c" <<'EOF'
 /* thyme-ksu: 4.19 缺失的 nofault 用户态拷贝实现（取自 v5.8 上游） */
 #include <linux/version.h>
 #include <linux/uaccess.h>
@@ -146,16 +150,17 @@ __weak long copy_from_user_nofault(void *dst, const void __user *src, size_t siz
 #endif /* < 5.8 */
 EOF
 
-if ! grep -q 'thyme-ksu: compat' "$KB"; then
-  cat >> "$KB" <<'EOF'
+  if ! grep -q 'thyme-ksu: compat' "$KB"; then
+    cat >> "$KB" <<'EOF'
 
 # thyme-ksu: compat（4.19 缺失 API + 强制包含声明头）
 ccflags-y += -include $(srctree)/drivers/kernelsu/thyme_compat.h
 subdir-ccflags-y += -include $(srctree)/drivers/kernelsu/thyme_compat.h
 obj-$(CONFIG_KSU) += thyme_compat_nofault.o
 EOF
+  fi
+  ls -l "$KSU_DIR/thyme_compat.h" "$KSU_DIR/thyme_compat_nofault.c"
 fi
-ls -l "$KSU_DIR/thyme_compat.h" "$KSU_DIR/thyme_compat_nofault.c"
 
 grep -q 'drivers/kernelsu/Kconfig' "$KERNEL_DIR/drivers/Kconfig" \
   || printf '\nsource "drivers/kernelsu/Kconfig"\n' >> "$KERNEL_DIR/drivers/Kconfig"

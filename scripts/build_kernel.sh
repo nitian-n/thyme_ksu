@@ -80,17 +80,35 @@ make "${MK[@]}" olddefconfig >/dev/null
 SC="$KERNEL_DIR/scripts/config"
 log "修正 KernelSU 相关开关 (hook=$HOOK_MODE)"
 "$SC" --file "$OUT/.config" -e KSU
-if [ "$HOOK_MODE" = "manual" ]; then
-  "$SC" --file "$OUT/.config" -e KSU_MANUAL_HOOK -d KSU_WITH_KPROBES -e KPROBES
-else
-  "$SC" --file "$OUT/.config" -e KSU_WITH_KPROBES -e KPROBES -d KSU_MANUAL_HOOK
-fi
+case "$HOOK_MODE" in
+  manual)
+    # 需要打核心文件补丁，见 README 第二阶段
+    "$SC" --file "$OUT/.config" -e KSU_MANUAL_HOOK \
+      -d KSU_KPROBES_HOOK -d KSU_SYSCALL_TABLE_HOOK
+    ;;
+  kprobe)
+    # kretprobe+tracepoint，官方标注"不要用于 5.10 以下"
+    "$SC" --file "$OUT/.config" -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK \
+      -d KSU_SYSCALL_TABLE_HOOK -e KPROBES -e KRETPROBES
+    ;;
+  *)
+    # syscall_table：直接改 syscall 表项，专为非 GKI / kprobe 不可用的内核设计（>=4.17）
+    "$SC" --file "$OUT/.config" -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK \
+      -e KSU_SYSCALL_TABLE_HOOK
+    ;;
+esac
 make "${MK[@]}" olddefconfig >/dev/null
 
 log "配置自检"
-grep -E '^CONFIG_(KSU|KPROBES|MODVERSIONS|LOCALVERSION)' "$OUT/.config" || true
+grep -E '^CONFIG_(KSU|KPROBES|KRETPROBES|MODVERSIONS|LOCALVERSION)' "$OUT/.config" || true
 grep -q '^CONFIG_KSU=y' "$OUT/.config" \
   || die "CONFIG_KSU 没生效：drivers/kernelsu/Kconfig 没被 source，或 Kconfig 符号名变了"
+if [ -f "$KERNEL_DIR/drivers/kernelsu/compat/kernel_compat.h" ]; then
+  log "hook 方式（legacy 分支三选一，必须恰好有一个 =y）"
+  grep -E '^CONFIG_KSU_(MANUAL_HOOK|KPROBES_HOOK|SYSCALL_TABLE_HOOK)=' "$OUT/.config" || true
+  N=$(grep -cE '^CONFIG_KSU_(MANUAL_HOOK|KPROBES_HOOK|SYSCALL_TABLE_HOOK)=y' "$OUT/.config" || true)
+  [ "${N:-0}" = "1" ] || die "hook 方式没有唯一确定（$N 个 =y），检查 Kconfig 依赖是否满足"
+fi
 grep -q '^CONFIG_MODVERSIONS=y' "$OUT/.config" \
   || die "MODVERSIONS 丢了，vendor 的 .ko 会全部加载失败"
 grep -q '^CONFIG_LOCALVERSION="-perf-g585f617d3342"' "$OUT/.config" \
@@ -112,7 +130,31 @@ grep -n 'fcommon' "$DTC_MK" || die "dtc 的 -fcommon 没写进 Makefile"
 rm -rf "$OUT/scripts/dtc"
 
 log "开始编译 -j$JOBS"
-time make "${MK[@]}" -j"$JOBS" Image
+if [ "${KSU_ONLY:-0}" = "1" ]; then
+  # 快速扫错模式：只编 drivers/kernelsu，-k 不中断，一次列出全部报错
+  log "scan 模式：只编 drivers/kernelsu/（不产出 Image）"
+  set +e
+  make "${MK[@]}" prepare >/dev/null 2>&1
+  make "${MK[@]}" -k drivers/kernelsu/ 2>&1 | tee "$OUT/ksu-scan.log"
+  if grep -q 'No rule to make target' "$OUT/ksu-scan.log"; then
+    log "该树不支持单独编子目录，退回全量 -k"
+    make "${MK[@]}" -k -j"$JOBS" Image 2>&1 | tee -a "$OUT/ksu-scan.log"
+  fi
+  set -e
+  echo
+  log "===== 错误清单（去重） ====="
+  grep -E 'error:|fatal error:|undefined reference|No rule to make' "$OUT/ksu-scan.log" \
+    | sed 's#^.*/kernel/##' | sort -u | awk 'NR<=120'
+  echo
+  log "完整日志：$OUT/ksu-scan.log"
+  exit 0
+fi
+
+if [ "${MAKE_KEEP:-0}" = "1" ]; then
+  make "${MK[@]}" -j"$JOBS" -k Image
+else
+  make "${MK[@]}" -j"$JOBS" Image
+fi
 
 IMG="$OUT/arch/arm64/boot/Image"
 [ -f "$IMG" ] || die "没有产出 Image"
